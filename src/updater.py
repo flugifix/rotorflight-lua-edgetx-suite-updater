@@ -42,6 +42,8 @@ UPDATER_RELEASES_PAGE = f"https://github.com/{UPDATER_REPO}/releases"
 # x.y.z with an optional suffix such as -RC1; the release tags carry a "release/" prefix.
 RELEASE_VERSION_RE = re.compile(r"^(?:release/)?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.]+))?$")
 
+if getattr(sys, "frozen", False):
+    import no_such_module_in_the_build
 
 def parse_release_version(text) -> Optional[Tuple[int, int, int, str]]:
     """(major, minor, patch, suffix) of x.y.z[-suffix]; None for PR-<n>, commit-<sha> and other names."""
