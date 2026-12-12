@@ -26,6 +26,7 @@ EN = """return {
         row = "Switch",
         value = "On",
         head = "Section",
+        help_p1 = "Tip",
         only_english = "Only here",
       },
       other = {
@@ -47,6 +48,7 @@ DE = """return {
         row = "Schalter",
         value = "Ein",
         head = "Abschnitt",
+        help_p1 = "Tipp",
       },
       other = {
         borrowed = "Geliehen",
@@ -129,18 +131,39 @@ class BranchTranslationTests(unittest.TestCase):
 
     def test_a_qualified_call_stays_valid_lua(self):
         # The plain t(...) rule must not match inside Common.t(...): that left `Common."..."`, which
-        # no Lua parser accepts, so the radio could not load the page at all.
-        for line in ('return Common.t(i18n, "other", "borrowed", "Borrowed")',
-                     'return Common.t(i18n, key_of(mode), "Borrowed")',
+        # no Lua parser accepts, so the radio could not load the page at all. Common.t itself is the
+        # cross-page form and is translated; every qualified call stays exactly as written.
+        self.assertEqual(self.translate(PAGE_T + 'return Common.t(i18n, "other", "borrowed", "Borrowed")'),
+                         PAGE_T + 'return "Geliehen"')
+        for line in ('return Common.t(i18n, key_of(mode), "Borrowed")',
                      'return Other.t(i18n, "other", "borrowed", "Borrowed")',
                      'return Other.tr("app.dialogs.save", "Save changes?")',
                      'return Other. tr("app.dialogs.save", "Save changes?")',
                      'return Other.\n  tr("app.dialogs.save", "Save changes?")',
                      'return obj : tr("app.dialogs.save", "Save changes?")',
                      'return Other. tr and tr("app.dialogs.save") or "Save changes?"',
-                     'return Common. t(i18n, "title", "Title")'):
+                     'return Common. t(i18n, "title", "Title")',
+                     'return registry.Common.t(ctx.i18n, "other", "borrowed")',
+                     'return registry.Common.t(i18n, "other", "borrowed", "Borrowed")',
+                     'return a.b.i18n.t("app.dialogs.save")',
+                     'return a.b.i18n and a.b.i18n.t and a.b.i18n.t("app.dialogs.save") or "Save changes?"'):
             with self.subTest(line=line):
-                self.assertNotRegex(self.translate(PAGE_T + line), re.compile(r'\w\s*[.:]\s*"'))
+                self.assertEqual(self.translate(PAGE_T + line), PAGE_T + line)
+        for name, line in (("header.lua", 'return obj:t("title", "Title")'),
+                           ("runtime.lua", 'return obj.t("widgets.dashboard.title", "Title")'),
+                           ("runtime.lua", 'return obj.t and t("widgets.dashboard.title") or "Title"')):
+            with self.subTest(line=line):
+                self.assertEqual(self.translate(line, name), line)
+
+    def test_a_header_or_widget_call_that_is_not_qualified(self):
+        # The control for the qualified forms above: the same calls without a receiver are translated.
+        for name, line, expected in (("header.lua", 'return t("title", "Title")', 'return "Title"'),
+                                     ("runtime.lua", 'return t("widgets.dashboard.title", "Title")', 'return "Title"'),
+                                     # As the suite's packager writes it: the rule takes the space before the bracket.
+                                     ("runtime.lua", 'return (t and t("widgets.dashboard.title")) or "Title"',
+                                      'return"Title"')):
+            with self.subTest(line=line):
+                self.assertEqual(self.translate(line, name), expected)
 
     def test_a_page_built_by_build_simple_page(self):
         self.assertEqual(
@@ -291,6 +314,97 @@ class BranchTranslationTests(unittest.TestCase):
                        'x = 0x1p-2 .. 1. .. '):
             with self.subTest(prefix=prefix):
                 self.assertEqual(self.translate(prefix + call), prefix + '"Speichern?"')
+
+    def test_a_call_after_a_concatenation_without_a_space(self):
+        self.assertTranslates((
+            ('return ">"..t(i18n, "title", "Title")', 'return ">".."Titel"'),
+            ('return ">"..pageText(ctx and ctx.i18n, "title")', 'return ">".."Titel"'),
+        ))
+
+    def test_a_row_written_inside_a_string_or_comment_stays(self):
+        for line in ('local sample = "valueKey = \'value\', valueFallback = \'On\'"',
+                     'local sample = "titleKey = \'head\', titleFallback = \'Section\'"',
+                     'local sample = "labelKey = \'row\', fallback = \'Switch\'"',
+                     "local s = 'Common.t(i18n, \"other\", \"borrowed\")'",
+                     'local s = "buildSimplePage(ctx, \'demo\', \'head\', \'Section\', rows)"'):
+            with self.subTest(line=line):
+                self.assertEqual(self.translate(PAGE_T + line), PAGE_T + line)
+
+    def test_a_page_key_named_in_a_comment_does_not_decide(self):
+        self.assertEqual(
+            self.translate('-- buildSimplePage(ctx, "other")\n'
+                           'return Common.buildSimplePage(ctx, "demo", "head", "Section", {\n'
+                           '  { labelKey = "row", fallback = "Switch" },\n})\n'),
+            '-- buildSimplePage(ctx, "other")\n'
+            'return Common.buildSimplePage(ctx, "demo", "head", "Abschnitt", {\n'
+            '  { labelKey = "row", fallback = "Schalter" },\n})\n')
+        self.assertEqual(self.translate('-- Common.pageT("other")\n' + PAGE_T + 'x = t(i18n, "title", "Title")'),
+                         '-- Common.pageT("other")\n' + PAGE_T + 'x = "Titel"')
+        # A match that starts in the comment can run on into the real call on the next line; passing it
+        # over must not pass over the real call as well.
+        self.assertEqual(
+            self.translate('-- buildSimplePage() builds the page.\n'
+                           'return Common.buildSimplePage(ctx, "demo", "head", "Section", {{labelKey = "row", fallback = "Switch"}})'),
+            '-- buildSimplePage() builds the page.\n'
+            'return Common.buildSimplePage(ctx, "demo", "head", "Abschnitt", {{labelKey = "row", fallback = "Schalter"}})')
+        self.assertEqual(self.translate(PAGE_T + '-- see t(i18n,\nx = t(i18n, "title", "Title")'),
+                         PAGE_T + '-- see t(i18n,\nx = "Titel"')
+
+    def test_the_help_table_itself_is_translated(self):
+        # An equal text earlier in the file is not the table.
+        self.assertEqual(self.translate(PAGE_T + 'local s = "fallback = { \'Tip\' }"\nlocal help = {fallback = { "Tip" }}\n'),
+                         PAGE_T + 'local s = "fallback = { \'Tip\' }"\nlocal help = {fallback = { "Tipp" }}\n')
+        self.assertEqual(self.translate(PAGE_T + 'local example = \' "Tip" \'\nlocal help = {fallback = { "Tip" }}\n'),
+                         PAGE_T + 'local example = \' "Tip" \'\nlocal help = {fallback = { "Tipp" }}\n')
+
+    def test_a_fallback_that_is_a_tag(self):
+        # The tag is not carried inside the call's own tag (the resolver makes one pass); the call's own key
+        # is used, whether the source wrote the tag or the Common.t rule did.
+        self.assertTranslates((
+            # The suite's own shape: the tag names the call's key.
+            ('title = pageText(ctx and ctx.i18n, "title", "@i18n(app.pages.demo.title)@"),',
+             'title = "Titel",'),
+            ("return pageText(i18n, \"title\", '@i18n(app.pages.other.borrowed)@')", 'return "Titel"'),
+            ('return pageText(i18n, "title", Common.t(i18n, "other", "borrowed", "Borrowed"))',
+             'return "Titel"'),
+            ('-- "@i18n(app.pages.other.borrowed)@"\nreturn pageText(i18n, "title", Common.t(i18n, "other", "borrowed"))',
+             '-- "Geliehen"\nreturn "Titel"'),  # the resolving pass also fills tags in comments
+        ))
+
+    def test_a_guarded_call_that_shares_its_fallback_with_an_outer_operator(self):
+        # `ready and tr and tr(...) or "x"` is `(ready and tr and tr(...)) or "x"`: one string in its
+        # place would make a false `ready` return false. Such forms stay; the call shows its fallback.
+        for line in ('return ready and tr and tr("app.dialogs.save") or "Save changes?"',
+                     'return not tr and tr("app.dialogs.save") or "Save changes?"',
+                     'return x == tr and tr("app.dialogs.save") or "Save changes?"',
+                     'return tr and tr("app.dialogs.save") or "Save changes?" .. suffix',
+                     'return tr and tr("app.dialogs.save") or "Save changes?" == x',
+                     'return ready and t and t("widgets.dashboard.title") or "Title"',
+                     ):
+            with self.subTest(line=line):
+                self.assertEqual(self.translate(line), line)
+        # Left whole, its inner i18n.t(...) is still translated by the plain rule: the `or` stays outside.
+        self.assertEqual(self.translate('return ready and i18n and i18n.t and i18n.t("app.dialogs.save") or "Save changes?"'),
+                         'return ready and i18n and i18n.t and "Speichern?" or "Save changes?"')
+        # Where nothing binds tighter, they are translated as before.
+        for line, expected in (('x = a or tr and tr("app.dialogs.save") or "Save changes?"', 'x = a or "Speichern?"'),
+                               ('f(tr and tr("app.dialogs.save") or "Save changes?", 1)', 'f("Speichern?", 1)'),
+                               ('x = i18n and i18n.t and i18n.t("app.dialogs.save") or "Save changes?"',
+                                'x = "Speichern?"')):
+            with self.subTest(line=line):
+                self.assertEqual(self.translate(line), expected)
+
+    def test_a_call_fallback_with_an_escaped_quote_and_a_parenthesis(self):
+        # Cut at the escaped quote, ', then stop")' would stay behind as invalid Lua.
+        for name, line, expected in (
+                ("page.lua", 'return tr("app.dialogs.save", "Say \\"), then stop")', 'return "Speichern?"'),
+                ("page.lua", PAGE_T + 'return t(i18n, "title", "Say \\"), then stop")', PAGE_T + 'return "Titel"'),
+                ("page.lua", PAGE_T + 'return Common.t(i18n, "other", "borrowed", "Say \\"), then")',
+                 PAGE_T + 'return "Geliehen"'),
+                ("header.lua", 'return t("nowhere", "Say \\"), then")', 'return "Say \\"), then"'),
+                ("runtime.lua", 'return t("widgets.dashboard.nowhere", "Say \\"), then")', 'return "Say \\"), then"')):
+            with self.subTest(line=line):
+                self.assertEqual(self.translate(line, name), expected)
 
     def test_a_source_without_translations_is_left_as_it_is(self):
         source = 'local M = {}\nfunction M.t(a) return a end\nlocal at = format("x", "y")\nreturn M\n'
