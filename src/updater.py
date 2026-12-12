@@ -4,6 +4,8 @@ Rotorflight Lua EdgeTX Suite Updater / Installer
 A desktop utility to download, install, and update the Rotorflight Lua suite for EdgeTX radios.
 """
 
+import array
+import bisect
 import os
 import sys
 import json
@@ -342,6 +344,71 @@ def _strip_lua_comment(line: str) -> str:
     return line
 
 
+_LUA_SPACE = re.compile(r"[ \t\n\r\f\v]+")
+_LUA_LINE_COMMENT = re.compile(r"--[^\n\r]*")
+_LUA_FIRST_LINE = re.compile(r"#[^\n\r]*")
+_LUA_DIGITS = frozenset("0123456789")
+_LUA_LONG_OPEN = re.compile(r"\[(=*)\[")
+_LUA_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# As Lua's read_numeral: hex digits and dots, an exponent mark may carry a sign.
+_LUA_NUMBER = re.compile(r"0[xX](?:[pP][+-]?|[0-9A-Fa-f.])*|(?:[eE][+-]?|[0-9A-Fa-f.])+")
+# A short string: an escape takes the next character, a line break (\r\n or \n\r as one) or, after \z,
+# all following white space. An unescaped line break ends an unfinished string, as Lua stops there.
+_LUA_SHORT_STRING = {
+    quote: re.compile(quote + r"(?:[^%s\\\n\r]|\\z[ \t\n\r\f\v]*|\\(?:\r\n?|\n\r?)|\\.)*%s?" % (quote, quote), re.DOTALL)
+    for quote in ('"', "'")
+}
+
+
+def lua_tokens(text: str):
+    """Split Lua source into (kind, start, end) spans that cover it without gaps.
+
+    Kinds: "space" (also a leading byte order mark), "comment" (line, long of any level, and a first line
+    starting with '#'), "string"
+    (short with escapes, long of any level), "name", "number" and "symbol" ('...', '..', '::' and
+    every other character on its own). Only as much of Lua as finding token boundaries needs: an
+    unfinished string or comment runs to the end of its line or of the text, nothing is rejected.
+
+    """
+    i, n = 0, len(text)
+    if text.startswith("\ufeff"):
+        i = 1
+        yield "space", 0, i
+    if text.startswith("#", i):
+        start, i = i, _LUA_FIRST_LINE.match(text, i).end()
+        yield "comment", start, i
+    while i < n:
+        ch = text[i]
+        if ch in " \t\n\r\f\v":
+            kind, end = "space", _LUA_SPACE.match(text, i).end()
+        elif text.startswith("--", i):
+            kind = "comment"
+            m = _LUA_LONG_OPEN.match(text, i + 2)
+            if m:
+                close = text.find("]" + m.group(1) + "]", m.end())
+                end = n if close < 0 else close + len(m.group(1)) + 2
+            else:
+                end = _LUA_LINE_COMMENT.match(text, i).end()
+        elif ch == "[" and _LUA_LONG_OPEN.match(text, i):
+            m = _LUA_LONG_OPEN.match(text, i)
+            close = text.find("]" + m.group(1) + "]", m.end())
+            kind, end = "string", n if close < 0 else close + len(m.group(1)) + 2
+        elif ch in "\"'":
+            kind, end = "string", _LUA_SHORT_STRING[ch].match(text, i).end()
+        elif ch == "_" or ch.isascii() and ch.isalpha():
+            kind, end = "name", _LUA_NAME.match(text, i).end()
+        elif ch in _LUA_DIGITS or ch == "." and text[i + 1:i + 2] in _LUA_DIGITS:
+            kind, end = "number", _LUA_NUMBER.match(text, i).end()
+        elif text.startswith("...", i):
+            kind, end = "symbol", i + 3
+        elif text.startswith("..", i) or text.startswith("::", i):
+            kind, end = "symbol", i + 2
+        else:
+            kind, end = "symbol", i + 1
+        yield kind, i, end
+        i = end
+
+
 def precompile_i18n(content: str, file_name: str) -> str:
     """One Lua source with its translation calls and key/fallback rows turned into @i18n(...)@ tags.
 
@@ -350,30 +417,100 @@ def precompile_i18n(content: str, file_name: str) -> str:
     radio. They are built in rather than run from the branch, so that an install does not execute code
     out of the archive it installs. When the suite adds a rule there, it has to be added here too.
 
-    Two patterns are stricter than the suite's, where a match would leave invalid Lua behind: a quoted
-    fallback ends at the first quote that is not escaped (lua_string), and no call is taken out of a
-    qualified name, also with whitespace after its dot (qualified).
+    Stricter than the suite's where a match would leave invalid Lua behind or change what the code
+    returns, decided on Lua tokens (lua_tokens):
+    - a quoted fallback ends at the first quote that no backslash escapes (lua_string);
+    - no call or key/fallback row is taken out of a string or comment, and no call out of a qualified
+      name (left_as_written); the page key comes from the first call outside strings and comments;
+    - an `x and x("key") or "fallback"` form is replaced only where no operator binding tighter than
+      `or` touches it (shares_operands);
+    - the help table is the first one outside strings and comments, replaced at its own position, not
+      at the first equal text.
     """
-    # Whether the call a rule matched is the member part of a qualified name (`Other.tr(...)`,
-    # `Other. tr(...)`, `obj:tr(...)`), read off the Lua token before it, skipping whitespace and,
-    # when the call starts a line, the line comments of the lines above (a comment cannot end before
-    # code on its own line). Replacing such a call would leave `Other."..."` behind. The two dots of a
-    # concatenation are no such token. A long string or block comment inside one of those lines is
-    # taken out first; one spanning several lines is not modelled.
-    def qualified(m):
-        before = m.string[:m.start()]
-        head, newline, line = before.rpartition("\n")
-        if not line.strip():
-            before = head
-            while True:
-                before = before.rstrip()
-                head, newline, line = before.rpartition("\n")
-                code = _strip_lua_comment(re.sub(r"(?:--)?\[(=*)\[.*?\]\1\]", " ", line))
-                if code == line:
-                    break
-                before = head + newline + code
-        before = before.rstrip()
-        return before.endswith(":") or (before.endswith(".") and not before.endswith(".."))
+    # Whether the call a rule matched has to stay as written, decided on Lua tokens:
+    # - it starts inside a string or a comment, so it is text, not a call; replacing it would put the
+    #   tag's quotes into the string;
+    # - it is the member part of a qualified name (`Other.tr(...)`, `Other. tr(...)`, `obj:tr(...)`):
+    #   the last Lua token before it, past white space and comments, is a '.' or ':'. Replacing it
+    #   would leave `Other."..."` behind. A concatenation's '..', a label's '::' and a number such as
+    #   `1.` are tokens of their own.
+    # The text a rule works on is tokenized once, at its first match, and only when a rule matches.
+    tokens = {"text": None}
+
+    def scan(text):
+        if tokens["text"] is not text:
+            # Machine integers rather than lists of int objects: a long page has tens of thousands of tokens.
+            starts, ends, text_starts, text_ends = (array.array("q") for _ in range(4))
+            for kind, start, end in lua_tokens(text):
+                if kind in ("string", "comment"):
+                    text_starts.append(start)
+                    text_ends.append(end)
+                if kind not in ("space", "comment"):
+                    starts.append(start)
+                    ends.append(end)
+            tokens.update(text=text, starts=starts, ends=ends, text_starts=text_starts, text_ends=text_ends)
+        return tokens
+
+    def text_end(text, pos):
+        # The end of the string or comment pos lies in, or None when it lies in code.
+        t = scan(text)
+        j = bisect.bisect_right(t["text_starts"], pos) - 1
+        return t["text_ends"][j] if j >= 0 and pos < t["text_ends"][j] else None
+
+    def in_text(text, pos):
+        return text_end(text, pos) is not None
+
+    def sub_outside_text(pattern, repl, text, name_at=None):
+        # As re.sub, but a match that starts inside a string or comment is passed over by searching on from
+        # the end of that string or comment, not from the end of the match: a match that starts in a comment
+        # can run on into the code after it (`-- buildSimplePage() ...` and the real call on the next line)
+        # and would hide the real call. name_at gives the position to judge when the match may open with
+        # brackets or white space.
+        rx, out, last, pos = re.compile(pattern), [], 0, 0
+        while True:
+            m = rx.search(text, pos)
+            if m is None:
+                break
+            end = text_end(text, m.start() if name_at is None else name_at(m))
+            if end is not None:
+                pos = end
+                continue
+            out.append(text[last:m.start()])
+            out.append(repl(m))
+            last = pos = m.end()
+        if not out:
+            return text
+        out.append(text[last:])
+        return "".join(out)
+
+    def token_before(text, pos):
+        # The last Lua token ending at or before pos, past white space and comments ("" at the start).
+        t = scan(text)
+        i = bisect.bisect_right(t["ends"], pos) - 1
+        return text[t["starts"][i]:t["ends"][i]] if i >= 0 else ""
+
+    def left_as_written(m, pos=None):
+        pos = m.start() if pos is None else pos
+        return in_text(m.string, pos) or token_before(m.string, pos) in (".", ":")
+
+    # The `x and x("key") or "fallback"` forms are replaced as one operand only when no operator that binds
+    # tighter than `or` touches them. In `ready and tr and tr("key") or "Save"` the `or` belongs to the whole
+    # `ready and ...`; a string in its place turns a false `ready` into `false`. Such a form stays as written
+    # and shows its fallback. Keywords are name tokens, and `==`, `~=`, `<=`, `>=` arrive as two symbols.
+    binds_tighter = frozenset(("and", "not", "..", "<", ">", "~", "|", "&", "+", "-", "*", "/", "%", "^", "#"))
+
+    def shares_operands(m):
+        text, t = m.string, scan(m.string)
+        i = bisect.bisect_right(t["ends"], m.start()) - 1
+        if i >= 0:
+            before = text[t["starts"][i]:t["ends"][i]]
+            if before in binds_tighter:
+                return True
+            if before == "=" and t["starts"][i] > 0 and text[t["starts"][i] - 1] in "=<>~":
+                return True
+        j = bisect.bisect_left(t["starts"], m.end())
+        after = text[t["starts"][j]:t["ends"][j]] if j < len(t["starts"]) else ""
+        return after != "not" and after != "#" and (after in binds_tighter or after == "=")
 
     # A quoted Lua string as the rules below read it: the quote, then its text up to the same quote that no
     # backslash escapes. Stopping at an escaped one would leave the rest of a fallback such as
@@ -381,18 +518,38 @@ def precompile_i18n(content: str, file_name: str) -> str:
     def lua_string(quote_group):
         return r'(["\'])((?:\\.|(?!\%d)[^\\\n])*)\%d' % (quote_group, quote_group)
 
+    # A tag's fallback carries its quotes without a backslash, because the resolving pass escapes what it
+    # inserts. While the rules run, a double quote in a fallback is held as a character the source does not
+    # contain, so that every tag stays a valid Lua string for the token lookups of the later rules. It is
+    # put back before the text is returned.
+    held_quote = next(chr(c) for c in range(1, 0x110000) if chr(c) not in content and chr(c) not in '\t\n\r')
+
     def encode_fallback(s):
         # The quotes without their backslash: the resolving pass escapes what it inserts.
         s = re.sub(r'\\(.)', lambda m: m.group(1) if m.group(1) in '"\'' else m.group(0), s)
+        s = s.replace('"', held_quote)
         return s.replace('|', '__PIPE__').replace(')', '__RPAREN__').replace('(', '__LPAREN__').replace(',', '__COMMA__').replace('@', '__AT__')
 
+    def first_outside_text(pattern, text):
+        # The first match that does not start inside a string or a comment: a call commented out above the
+        # real one must not decide the page's key.
+        rx, pos = re.compile(pattern), 0
+        while True:
+            m = rx.search(text, pos)
+            if m is None:
+                return None
+            end = text_end(text, m.start())
+            if end is None:
+                return m
+            pos = end
+
     # 1. Find pageT / Common.pageT prefix
-    m_prefix = re.search(r'(?:pageT|Common\.pageT)\s*\(\s*["\']([^"\']+)["\']\s*\)', content)
+    m_prefix = first_outside_text(r'(?:pageT|Common\.pageT)\s*\(\s*["\']([^"\']+)["\']\s*\)', content)
     prefix = m_prefix.group(1) if m_prefix else None
 
     # 2. If it's a help file, let's also look for keyPrefix
     if not prefix:
-        m_keyprefix = re.search(r'keyPrefix\s*=\s*["\']([^"\']+)["\']', content)
+        m_keyprefix = first_outside_text(r'keyPrefix\s*=\s*["\']([^"\']+)["\']', content)
         if m_keyprefix:
             prefix = m_keyprefix.group(1)
             # Remove the "app.pages." from keyPrefix if it's there
@@ -403,7 +560,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
     # so it needs neither a pageT call nor a keyPrefix local to be resolvable. Without this
     # such a page produces no marker at all and ships its English fallbacks in every locale.
     if not prefix:
-        m_simple = re.search(r'buildSimplePage\s*\(\s*[^,]+,\s*["\']([^"\']+)["\']', content)
+        m_simple = first_outside_text(r'buildSimplePage\s*\(\s*[^,]+,\s*["\']([^"\']+)["\']', content)
         if m_simple:
             prefix = m_simple.group(1)
 
@@ -415,22 +572,24 @@ def precompile_i18n(content: str, file_name: str) -> str:
         # BEFORE the generic pageText/t pattern below, because both can match the same
         # call and only this one resolves the borrowed page key.
         def sub_commont(m):
+            if left_as_written(m):
+                return m.group(0)
             page_key = m.group(1)
             key = m.group(2)
             if m.group(4) is not None:
                 fallback = encode_fallback(m.group(4))
                 return f'"@i18n(app.pages.{page_key}.{key}|{fallback})@"'
             return f'"@i18n(app.pages.{page_key}.{key})@"'
-        pattern_common = r'\bCommon\.t\s*\(\s*(?:(?:[a-zA-Z0-9_.]+\.)?i18n|nil)\s*,\s*["\']([^"\']+)["\']\s*,\s*["\']([^"\']+)["\'](?:\s*,\s*(["\'])(.*?)\3)?\s*\)'
-        content = re.sub(pattern_common, sub_commont, content)
+        pattern_common = r'\bCommon\.t\s*\(\s*(?:(?:[a-zA-Z0-9_.]+\.)?i18n|nil)\s*,\s*["\']([^"\']+)["\']\s*,\s*["\']([^"\']+)["\'](?:\s*,\s*' + lua_string(3) + r')?\s*\)'
+        content = sub_outside_text(pattern_common, sub_commont, content)
 
         # Replace pageText(i18n, "key", "fallback") or pageText(ctx.i18n, "key", "fallback") or t(i18n, "key", "fallback") or t(ctx.i18n, "key")
         # The i18n argument may also be guarded, pageText(ctx and ctx.i18n, "key", "fallback"):
         # the marker never uses that argument, and without the guard form every such call
         # shipped as written and showed its English fallback in every locale.
-        pattern = r'(?<![\w.])(?:pageText|t)\s*\(\s*(?:(?:[a-zA-Z0-9_.]+\s+and\s+)?(?:[a-zA-Z0-9_.]+\.)?i18n|nil)\s*,\s*["\']([^"\']+)["\'](?:\s*,\s*(["\'])(.*?)\2)?\s*\)'
+        pattern = r'(?<!\w)(?:pageText|t)\s*\(\s*(?:(?:[a-zA-Z0-9_.]+\s+and\s+)?(?:[a-zA-Z0-9_.]+\.)?i18n|nil)\s*,\s*["\']([^"\']+)["\'](?:\s*,\s*' + lua_string(2) + r')?\s*\)'
         def sub_pagetext(m):
-            if qualified(m):
+            if left_as_written(m):
                 return m.group(0)
             key = m.group(1)
             # A fallback that is itself a marker is not carried inside this one: the resolver
@@ -439,38 +598,44 @@ def precompile_i18n(content: str, file_name: str) -> str:
                 fallback = encode_fallback(m.group(3))
                 return f'"@i18n({full_prefix}.{key}|{fallback})@"'
             return f'"@i18n({full_prefix}.{key})@"'
-        content = re.sub(pattern, sub_pagetext, content)
+        content = sub_outside_text(pattern, sub_pagetext, content)
 
         # Support titleKey = "key", titleFallback = "fallback"
         pattern_title = r'\btitleKey\s*=\s*["\']([^"\']+)["\']\s*,\s*titleFallback\s*=\s*' + lua_string(2)
         def sub_title(m):
+            if left_as_written(m):
+                return m.group(0)
             key = m.group(1)
             fallback = encode_fallback(m.group(3))
             return f'titleKey = "{key}", titleFallback = "@i18n({full_prefix}.{key}|{fallback})@"'
-        content = re.sub(pattern_title, sub_title, content)
+        content = sub_outside_text(pattern_title, sub_title, content)
 
         # Support labelKey = "key", labelFallback = "fallback" or fallback = "fallback"
         pattern_label = r'\blabelKey\s*=\s*["\']([^"\']+)["\']\s*,\s*(labelFallback|fallback)\s*=\s*' + lua_string(3)
         def sub_label(m):
+            if left_as_written(m):
+                return m.group(0)
             key = m.group(1)
             prop = m.group(2)
             fallback = encode_fallback(m.group(4))
             return f'labelKey = "{key}", {prop} = "@i18n({full_prefix}.{key}|{fallback})@"'
-        content = re.sub(pattern_label, sub_label, content)
+        content = sub_outside_text(pattern_label, sub_label, content)
 
         # Support valueKey = "key", valueFallback = "fallback" -- the other half of the
         # row that labelKey/labelFallback above covers. A settings row carries both, and
         # resolving only the label leaves every value in English.
         pattern_value = r'\bvalueKey\s*=\s*["\']([^"\']+)["\']\s*,\s*(valueFallback|fallback)\s*=\s*' + lua_string(3)
         def sub_value(m):
+            if left_as_written(m):
+                return m.group(0)
             key = m.group(1)
             prop = m.group(2)
             fallback = encode_fallback(m.group(4))
             return f'valueKey = "{key}", {prop} = "@i18n({full_prefix}.{key}|{fallback})@"'
-        content = re.sub(pattern_value, sub_value, content)
+        content = sub_outside_text(pattern_value, sub_value, content)
 
         # 3. If it's a help file with fallback = { ... }
-        m_fallback = re.search(r'fallback\s*=\s*\{(.*?)\}', content, re.DOTALL)
+        m_fallback = first_outside_text(r'(?s)fallback\s*=\s*\{(.*?)\}', content)
         if m_fallback:
             fallback_block = m_fallback.group(1)
             strings = re.findall(r'(["\'])(.*?)\1', fallback_block)
@@ -479,7 +644,9 @@ def precompile_i18n(content: str, file_name: str) -> str:
                 fallback = encode_fallback(string)
                 tag = f'"@i18n({full_prefix}.help_p{idx+1}|{fallback})@"'
                 new_block = new_block.replace(f'{quote}{string}{quote}', tag, 1)
-            content = content.replace(fallback_block, new_block, 1)
+            # The captured table itself, not the first text equal to it, which may sit earlier in the file.
+            start, end = m_fallback.span(1)
+            content = content[:start] + new_block + content[end:]
 
     # 3b. The section header of a simple settings page. It is passed POSITIONALLY --
     # buildSimplePage(ctx, "pageKey", "sectionKey", "Fallback", rows) -- so none of the
@@ -487,69 +654,84 @@ def precompile_i18n(content: str, file_name: str) -> str:
     pattern_section = (r'(\bbuildSimplePage\s*\(\s*[^,]+,\s*)(["\'])([^"\']+)\2(\s*,\s*)'
                        r'(["\'])([^"\']+)\5(\s*,\s*)' + lua_string(8))
     def sub_section(m):
+        # Only the string/comment half of the guard: the call itself is qualified (Common.buildSimplePage).
+        if in_text(m.string, m.start()):
+            return m.group(0)
         page_key, section_key = m.group(3), m.group(6)
         fallback = encode_fallback(m.group(9))
         return (f'{m.group(1)}"{page_key}"{m.group(4)}"{section_key}"{m.group(7)}'
                 f'"@i18n(app.pages.{page_key}.{section_key}|{fallback})@"')
-    content = re.sub(pattern_section, sub_section, content)
+    content = sub_outside_text(pattern_section, sub_section, content)
 
     # 4. Header buttons in header.lua
     if file_name == "header.lua":
-        pattern_header = r'\bt\s*\(\s*["\']([^"\']+)["\']\s*,\s*(["\'])(.*?)\2\s*\)'
+        pattern_header = r'\bt\s*\(\s*["\']([^"\']+)["\']\s*,\s*' + lua_string(2) + r'\s*\)'
         def sub_header(m):
+            if left_as_written(m):
+                return m.group(0)
             key = m.group(1)
             fallback = encode_fallback(m.group(3))
             return f'"@i18n(app.actions.{key}|{fallback})@"'
-        content = re.sub(pattern_header, sub_header, content)
+        content = sub_outside_text(pattern_header, sub_header, content)
 
     # 5. Widget dynamic translation in runtime.lua & fullscreen_menu.lua
     # Pattern: (t and t("widgets.dashboard.key")) or "fallback"
     pattern_widget_t_and_t = r'\(?\s*\(?\s*\bt\s+and\s+t\s*\(\s*["\']([^"\']+)["\']\s*\)\s*\)?\s*\)?\s*or\s*' + lua_string(2)
+    def widget_name_at(m):
+        # The match may open with brackets or white space; the guard reads the call's name.
+        return m.start() + len(m.group(0)) - len(m.group(0).lstrip("( \t\r\n"))
+
     def sub_widget_t_and_t(m):
+        if left_as_written(m, widget_name_at(m)) or shares_operands(m):
+            return m.group(0)
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
         return f'"@i18n({key}|{fallback})@"'
-    content = re.sub(pattern_widget_t_and_t, sub_widget_t_and_t, content)
+    content = sub_outside_text(pattern_widget_t_and_t, sub_widget_t_and_t, content, widget_name_at)
 
     # Pattern: t("widgets.dashboard.key", "fallback")
-    pattern_widget_t = r'\bt\s*\(\s*["\'](widgets\.dashboard\.[^"\']+)["\']\s*,\s*(["\'])(.*?)\2\s*\)'
+    pattern_widget_t = r'\bt\s*\(\s*["\'](widgets\.dashboard\.[^"\']+)["\']\s*,\s*' + lua_string(2) + r'\s*\)'
     def sub_widget_t(m):
+        if left_as_written(m):
+            return m.group(0)
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
         return f'"@i18n({key}|{fallback})@"'
-    content = re.sub(pattern_widget_t, sub_widget_t, content)
+    content = sub_outside_text(pattern_widget_t, sub_widget_t, content)
 
     # Pattern: state.i18n and state.i18n.t and state.i18n.t("key") or "fallback"
     pattern_i18n_full = r'\b(?:[a-zA-Z0-9_]+\.)?i18n\s+and\s+(?:[a-zA-Z0-9_]+\.)?i18n\.t\s+and\s+(?:[a-zA-Z0-9_]+\.)?i18n\.t\s*\(\s*["\']([^"\']+)["\']\s*\)\s*or\s*' + lua_string(2)
     def sub_i18n_full(m):
+        if left_as_written(m) or shares_operands(m):
+            return m.group(0)
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
         return f'"@i18n({key}|{fallback})@"'
-    content = re.sub(pattern_i18n_full, sub_i18n_full, content)
+    content = sub_outside_text(pattern_i18n_full, sub_i18n_full, content)
 
     # Pattern: tr and tr("key") or "fallback"
     pattern_tr_or = r'(?<!\w)tr\s+and\s+tr\s*\(\s*["\']([^"\']+)["\']\s*\)\s*or\s*' + lua_string(2)
     def sub_tr_or(m):
-        if qualified(m):
+        if left_as_written(m) or shares_operands(m):
             return m.group(0)
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
         return f'"@i18n({key}|{fallback})@"'
-    content = re.sub(pattern_tr_or, sub_tr_or, content)
+    content = sub_outside_text(pattern_tr_or, sub_tr_or, content)
 
     # Pattern: tr("key", "fallback")
-    pattern_tr_call = r'(?<!\w)tr\s*\(\s*["\']([a-zA-Z0-9_]+\.[a-zA-Z0-9_\.]+)["\']\s*,\s*(["\'])(.*?)\2\s*\)'
+    pattern_tr_call = r'(?<!\w)tr\s*\(\s*["\']([a-zA-Z0-9_]+\.[a-zA-Z0-9_\.]+)["\']\s*,\s*' + lua_string(2) + r'\s*\)'
     def sub_tr_call(m):
-        if qualified(m):
+        if left_as_written(m):
             return m.group(0)
         key = m.group(1)
         fallback = encode_fallback(m.group(3))
         return f'"@i18n({key}|{fallback})@"'
-    content = re.sub(pattern_tr_call, sub_tr_call, content)
+    content = sub_outside_text(pattern_tr_call, sub_tr_call, content)
 
     # Pattern: i18n.t("key")
     pattern_i18n_t = r'\b(?:[a-zA-Z0-9_]+\.)?i18n\.t\s*\(\s*["\']([^"\']+)["\']\s*\)'
-    content = re.sub(pattern_i18n_t, lambda m: f'"@i18n({m.group(1)})@"', content)
+    content = sub_outside_text(pattern_i18n_t, lambda m: m.group(0) if left_as_written(m) else f'"@i18n({m.group(1)})@"', content)
 
     # 6. Specific splash screen defaults in runtime.lua and splash.lua
     if file_name == "splash.lua":
@@ -557,7 +739,7 @@ def precompile_i18n(content: str, file_name: str) -> str:
 
     if file_name == "runtime.lua":
         content = re.sub(r'self\.statusLine\s+or\s+["\']Please wait\.\.\.["\']', r'self.statusLine or "@i18n(widgets.dashboard.please_wait_for_telemetry)@"', content)
-    return content
+    return content.replace(held_quote, '"')
 
 
 class RadioDetector:
