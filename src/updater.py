@@ -23,6 +23,12 @@ from typing import List, Dict, Optional, Tuple
 
 APP_TITLE = "Rotorflight EdgeTX Suite Updater"
 APP_VERSION = "1.0.3"
+try:
+    # gen_version_info.py writes the version a build was made for (release tag, snapshot,
+    # PR-<n>, commit-<sha>). Without that file, as in a fresh checkout, APP_VERSION stays.
+    from _version import VERSION as APP_VERSION
+except ImportError:
+    pass
 DEFAULT_REPO = "rotorflight/rotorflight-lua-edgetx-suite"
 GITHUB_API_RELEASES = f"https://api.github.com/repos/{DEFAULT_REPO}/releases"
 
@@ -820,7 +826,7 @@ class RadioDetector:
 class RFSuiteUpdaterApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title(APP_TITLE)
+        self.root.title(f"{APP_TITLE} {APP_VERSION}")
         self.root.geometry("640x580")
         self.root.minsize(580, 520)
 
@@ -840,6 +846,8 @@ class RFSuiteUpdaterApp:
 
         self._configure_styles()
         self._build_ui()
+
+        self.log(f"{APP_TITLE} {APP_VERSION}")
 
         # Initial background scan
         self.root.after(100, self.refresh_drives)
@@ -2081,6 +2089,11 @@ class RFSuiteUpdaterApp:
 
 
 def main():
+    # For scripts and CI, from a source run or the Linux build. The windowed Windows build has no
+    # console; its version is in the window title and the file properties.
+    if "--version" in sys.argv[1:]:
+        print(APP_VERSION)
+        return
     root = tk.Tk()
     app = RFSuiteUpdaterApp(root)
     root.mainloop()

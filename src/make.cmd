@@ -2,7 +2,7 @@
 setlocal
 cd /d %~dp0
 
-if not defined UPDATER_VERSION set UPDATER_VERSION=1.0.3
+rem Without UPDATER_VERSION, gen_version_info.py takes APP_VERSION from updater.py.
 
 echo [1/6] Checking for pyinstaller...
 pyinstaller --version >nul 2>&1
@@ -11,7 +11,7 @@ if errorlevel 1 (
     pip install -r requirements_updater.txt || goto :error
 )
 
-echo [2/6] Generating version info (%UPDATER_VERSION%)...
+echo [2/6] Generating version info...
 python gen_version_info.py || goto :error
 
 echo [3/6] Compiling updater.py to standalone EXE...
@@ -28,6 +28,7 @@ echo [5/6] Cleaning up build tree...
 rd /s /q build
 rd /s /q dist
 del /q rotorflight-lua-edgetx-suite-updater.spec
+del /q _version.py
 
 echo [6/6] Build complete. rotorflight-lua-edgetx-suite-updater.exe is ready at: ..\rotorflight-lua-edgetx-suite-updater.exe
 goto :eof
