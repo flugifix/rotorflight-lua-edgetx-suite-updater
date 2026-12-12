@@ -54,6 +54,10 @@ pip install -r requirements_updater.txt
 pyinstaller --onefile --windowed --name rotorflight-lua-edgetx-suite-updater updater.py
 ```
 
+### Version
+
+The window title shows the updater's version. The workflows set `UPDATER_VERSION` from the tag (`release/1.0.2` builds as `1.0.2`), or to `PR-<number>` and `commit-<sha>` for pull request and push builds, and run `python src/gen_version_info.py` before PyInstaller; it writes the version to `src/_version.py` (not committed) and, for Windows, to `version_info.txt`. Without `UPDATER_VERSION` (or `GIT_VER`) it writes `APP_VERSION` from `updater.py`. Where no `src/_version.py` was generated, as in a fresh checkout or a build without that step, the version is `APP_VERSION`; a generated one stays in effect for source runs until it is deleted (`make.cmd` deletes it after its build). `--version` prints it from a source run or the Linux build.
+
 ## macOS / Linux Notes
 
 - The updater uses `tkinter` for the GUI. Ensure your Python install includes Tk support.
