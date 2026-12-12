@@ -17,6 +17,7 @@ import platform
 import re
 import urllib.request
 import urllib.error
+import webbrowser
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from typing import List, Dict, Optional, Tuple
@@ -31,6 +32,64 @@ except ImportError:
     pass
 DEFAULT_REPO = "rotorflight/rotorflight-lua-edgetx-suite"
 GITHUB_API_RELEASES = f"https://api.github.com/repos/{DEFAULT_REPO}/releases"
+
+# The updater's own releases, read once per start to tell the user about a newer updater.
+# The list rather than /releases/latest: release candidates are published as ordinary releases,
+# so "latest" can be a candidate that hides a newer final release.
+UPDATER_REPO = "rotorflight/rotorflight-lua-edgetx-suite-updater"
+UPDATER_RELEASES_API = f"https://api.github.com/repos/{UPDATER_REPO}/releases?per_page=10"
+UPDATER_RELEASES_PAGE = f"https://github.com/{UPDATER_REPO}/releases"
+# x.y.z with an optional suffix such as -RC1; the release tags carry a "release/" prefix.
+RELEASE_VERSION_RE = re.compile(r"^(?:release/)?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.]+))?$")
+
+
+def parse_release_version(text) -> Optional[Tuple[int, int, int, str]]:
+    """(major, minor, patch, suffix) of x.y.z[-suffix]; None for PR-<n>, commit-<sha> and other names."""
+    m = RELEASE_VERSION_RE.match((text or "").strip()) if isinstance(text, str) else None
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4) or ""
+
+
+def is_newer_updater_release(running: str, latest_tag: str) -> bool:
+    """True when latest_tag is a final release above the running version.
+
+    A build whose name is not a version (PR, commit, most snapshots) is never told. A release
+    candidate is never announced, while the final release of a running candidate is.
+    """
+    cur = parse_release_version(running)
+    new = parse_release_version(latest_tag)
+    if cur is None or new is None or new[3]:
+        return False
+    # A final release sorts above its own candidates.
+    return new[:3] + (1,) > cur[:3] + (0 if cur[3] else 1,)
+
+
+def fetch_latest_updater_release(timeout: float = 8) -> Optional[Tuple[str, str]]:
+    """(tag, release page) of the highest final release among the updater's ten most recent, or None."""
+    try:
+        req = urllib.request.Request(UPDATER_RELEASES_API, headers={"User-Agent": "RFSuite-EdgeTX-Updater"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        # Offline, rate limited or an unexpected answer: there is nothing worth telling the user.
+        return None
+    best = None
+    for rel in data if isinstance(data, list) else []:
+        if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+            continue
+        version = parse_release_version(rel.get("tag_name"))
+        if version is None or version[3]:
+            continue  # not a release tag, or a release candidate
+        if best is None or version[:3] > best[0]:
+            best = (version[:3], rel)
+    if best is None:
+        return None
+    page = best[1].get("html_url")
+    if not isinstance(page, str) or not page.startswith(UPDATER_RELEASES_PAGE + "/"):
+        page = UPDATER_RELEASES_PAGE
+    return best[1]["tag_name"], page
+
 
 # Standard EdgeTX SD card folders. A SCRIPTS folder alone is not proof of a
 # radio (e.g. C:\SCRIPTS), so it must sit alongside several of these.
@@ -852,6 +911,7 @@ class RFSuiteUpdaterApp:
         # Initial background scan
         self.root.after(100, self.refresh_drives)
         self.root.after(200, self.fetch_releases_async)
+        self.root.after(300, self.check_for_newer_updater_async)
 
     def _set_icon(self):
         base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -906,6 +966,9 @@ class RFSuiteUpdaterApp:
 
         subtitle_lbl = ttk.Label(header_frame, text="Easily install and update Rotorflight Lua scripts on your EdgeTX radio", style="SubHeader.TLabel")
         subtitle_lbl.pack(anchor="w", pady=(2, 0))
+
+        # Shown only when a newer updater release exists.
+        self.updater_note_lbl = ttk.Label(header_frame, style="SubHeader.TLabel", foreground="#4ea1ff", cursor="hand2")
 
         # Main container
         main_frame = ttk.Frame(self.root, padding=(16, 4, 16, 12))
@@ -1196,6 +1259,28 @@ class RFSuiteUpdaterApp:
                         }]
                     })
         return builds
+
+    def check_for_newer_updater_async(self):
+        """Once per start, off the UI thread: note a newer updater release, say nothing otherwise."""
+        if parse_release_version(APP_VERSION) is None:
+            return  # a PR or commit build, or a snapshot not named as a version: nothing to compare
+
+        def _check():
+            latest = fetch_latest_updater_release()
+            if latest and is_newer_updater_release(APP_VERSION, latest[0]):
+                version = "{}.{}.{}".format(*parse_release_version(latest[0])[:3])
+                try:
+                    self.root.after(0, lambda: self._show_updater_note(version, latest[1]))
+                except (RuntimeError, tk.TclError):
+                    pass  # the window was closed while the request ran
+
+        threading.Thread(target=_check, daemon=True).start()
+
+    def _show_updater_note(self, version: str, page: str):
+        self.updater_note_lbl.configure(text=f"Updater {version} is available (this is {APP_VERSION}). Click to open its download page.")
+        self.updater_note_lbl.bind("<Button-1>", lambda e: webbrowser.open(page))
+        self.updater_note_lbl.pack(anchor="w", pady=(4, 0))
+        self.log(f"A newer updater is available: {version} ({page})")
 
     def fetch_releases_async(self):
         repo = self.selected_repo.get().strip() or DEFAULT_REPO
