@@ -10,6 +10,7 @@ A standalone desktop utility for Windows, macOS, and Linux to easily install, up
 - **User Settings Kept**: An install replaces the suite's code and never touches the folder that
   holds the pilot's settings and custom dashboard themes.
 - **Offline / Local Mode**: Supports manual installation from locally downloaded `.zip` files.
+- **Updater Update Notice**: At start, the updater reads its ten most recent releases once (one GitHub request) and, when one is a newer final release, shows a note under the title that opens its release page. Builds named `PR-<number>` or `commit-<sha>` skip this. Without a network, or when GitHub refuses, it says nothing.
 
 ## Download
 
